@@ -15,7 +15,7 @@ class handler(BaseHTTPRequestHandler):
         try:
             q = parse_qs(urlparse(self.path).query)
             if "demo" in q:
-                now = datetime(2026, 11, 23, 0, 10, tzinfo=make_dash.TZ)
+                now = make_dash.DEMO_NOW
                 data = make_dash.demo_weather()
             else:
                 now = datetime.now(make_dash.TZ)
