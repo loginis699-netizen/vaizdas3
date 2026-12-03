@@ -158,12 +158,12 @@ def build(fc, obs, now):
         if o.get("airTemperature") is not None and now - _utc(o["observationTimeUtc"]) <= OBS_MAX_AGE:
             cur = {"temp": o["airTemperature"],
                    "feels": o.get("feelsLikeTemperature") if o.get("feelsLikeTemperature") is not None else o["airTemperature"],
-                   "wind": (o.get("windSpeed") or 0) * 3.6,
+                   "wind": o.get("windSpeed") or 0,
                    "cond": cond(o.get("conditionCode") or near.get("conditionCode"))}
     if cur is None:
         cur = {"temp": near["airTemperature"],
                "feels": near["feelsLikeTemperature"] if near.get("feelsLikeTemperature") is not None else near["airTemperature"],
-               "wind": (near.get("windSpeed") or 0) * 3.6,
+               "wind": near.get("windSpeed") or 0,
                "cond": cond(near.get("conditionCode"))}
 
     start = now.replace(minute=0, second=0, microsecond=0)
@@ -350,7 +350,7 @@ def render(data, now, clock=True):
     icon(d, kind, 100, 250, 130)
     d.text((196, 178), fmt_t(cur["temp"]), font=f(104, True), fill=0)
     d.text((200, 296), text, font=fit(f, text, 34, W - 200 - 30), fill=0)
-    center(d, f"Jaučiasi {fmt_t(cur['feels'])}   ·   vėjas {cur['wind']:.0f} km/h", 340, f(26, True))
+    center(d, f"Jaučiasi {fmt_t(cur['feels'])}   ·   vėjas {cur['wind']:.0f} m/s", 340, f(26, True))
     d.line([30, 382, W - 30, 382], fill=0, width=3)
 
     # Hourly forecast
