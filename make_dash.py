@@ -2,7 +2,7 @@
 """Generates a 600x800 8-bit grayscale PNG dashboard for a Kindle (KT2).
 
 Usage:
-  python3 make_dash.py out.png            # live weather from Open-Meteo (no API key)
+  python3 make_dash.py out.png            # live weather from meteo.lt (no API key)
   python3 make_dash.py out.png --demo     # sample data, no network
   add --no-clock for static hosting (no big clock, shows "updated" time)
 Requires: Pillow.  Fonts: DejaVu Sans (change FONT_* paths if needed).
@@ -46,65 +46,189 @@ MONTHS = ["sausio", "vasario", "kovo", "balandžio", "gegužės", "birželio",
           "liepos", "rugpjūčio", "rugsėjo", "spalio", "lapkričio", "gruodžio"]
 
 
-def wmo(code):
-    """WMO weather code -> (Lithuanian text, icon kind)."""
-    if code == 0:
-        return "Giedra", "sun"
-    if code in (1, 2):
-        return "Mažai debesuota", "partly"
-    if code == 3:
-        return "Debesuota", "cloud"
-    if code in (45, 48):
-        return "Rūkas", "fog"
-    if code in (51, 53, 55, 56, 57):
-        return "Dulksna", "rain"
-    if code in (61, 63, 65, 66, 67, 80, 81, 82):
-        return "Lietus", "rain"
-    if code in (71, 73, 75, 77, 85, 86):
-        return "Sniegas", "snow"
-    if code in (95, 96, 99):
-        return "Perkūnija", "storm"
-    return "—", "cloud"
+# Weather source: Lithuanian Hydrometeorological Service (LHMT), https://api.meteo.lt
+import math
+from datetime import timedelta, timezone
+
+API = "https://api.meteo.lt/v1"
+PLACE = "vilnius"
+STATION = "vilniaus-ams"
+UA = {"User-Agent": "vaizdas3-kindle-dashboard/1.0"}
+OBS_MAX_AGE = timedelta(hours=3)
+
+# meteo.lt conditionCode -> (Lithuanian text, icon kind)
+COND = {
+    "clear": ("Giedra", "sun"),
+    "partly-cloudy": ("Mažai debesuota", "partly"),
+    "variable-cloudiness": ("Mažai debesuota", "partly"),
+    "cloudy-with-sunny-intervals": ("Su pragiedruliais", "partly"),
+    "cloudy": ("Debesuota", "cloud"),
+    "light-rain": ("Nedidelis lietus", "rain"),
+    "light-rain-at-times": ("Protarpiais lietus", "rain"),
+    "rain": ("Lietus", "rain"),
+    "rain-at-times": ("Protarpiais lietus", "rain"),
+    "rain-showers": ("Liūtys", "rain"),
+    "heavy-rain": ("Smarkus lietus", "rain"),
+    "freezing-rain": ("Lijundra", "rain"),
+    "thunder": ("Perkūnija", "storm"),
+    "isolated-thunderstorms": ("Perkūnija", "storm"),
+    "thunderstorms": ("Perkūnija", "storm"),
+    "heavy-rain-with-thunderstorms": ("Perkūnija", "storm"),
+    "squall": ("Škvalas", "storm"),
+    "light-sleet": ("Šlapdriba", "snow"),
+    "sleet": ("Šlapdriba", "snow"),
+    "sleet-showers": ("Šlapdriba", "snow"),
+    "sleet-at-times": ("Šlapdriba", "snow"),
+    "hail": ("Kruša", "snow"),
+    "light-snow": ("Nedidelis sniegas", "snow"),
+    "light-snow-at-times": ("Protarpiais sniegas", "snow"),
+    "snow": ("Sniegas", "snow"),
+    "snow-at-times": ("Protarpiais sniegas", "snow"),
+    "snow-showers": ("Sninga", "snow"),
+    "heavy-snow": ("Smarkus sniegas", "snow"),
+    "snowstorm": ("Pūga", "snow"),
+    "fog": ("Rūkas", "fog"),
+}
+# when picking a day's representative condition, ties go to the more severe one
+SEVERITY = ["clear", "partly-cloudy", "variable-cloudiness", "cloudy-with-sunny-intervals",
+            "cloudy", "fog", "light-snow", "light-snow-at-times", "snow-at-times",
+            "snow-showers", "snow", "heavy-snow", "snowstorm", "hail", "light-sleet",
+            "sleet-at-times", "sleet-showers", "sleet", "freezing-rain", "light-rain",
+            "light-rain-at-times", "rain-at-times", "rain-showers", "rain", "heavy-rain",
+            "thunder", "isolated-thunderstorms", "thunderstorms",
+            "heavy-rain-with-thunderstorms", "squall"]
 
 
-def fetch_weather():
-    url = (
-        "https://api.open-meteo.com/v1/forecast"
-        f"?latitude={LAT}&longitude={LON}"
-        "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m"
-        "&hourly=temperature_2m,precipitation_probability"
-        "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset"
-        "&timezone=Europe%2FVilnius&forecast_days=4"
-    )
-    with urllib.request.urlopen(url, timeout=20) as r:
+def cond(code):
+    return COND.get(code, ("—", "cloud"))
+
+
+def _get(url):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=8) as r:
         return json.load(r)
 
 
+def _utc(s):
+    """'2026-12-03 02:00:00' (UTC) -> aware datetime in Vilnius time."""
+    return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).astimezone(TZ)
+
+
+def fmt_t(t):
+    r = round(t)
+    return "0°" if r == 0 else f"{r:+d}°"
+
+
+def sun_times(d):
+    """Sunrise / sunset (local datetimes) for date d at LAT/LON (NOAA approximation)."""
+    n = d.timetuple().tm_yday
+    g = 2 * math.pi / 365 * (n - 1)
+    eqt = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g)
+                    - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    dec = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g)
+           - 0.006758 * math.cos(2 * g) + 0.000907 * math.sin(2 * g)
+           - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    lat = math.radians(LAT)
+    x = math.cos(math.radians(90.833)) / (math.cos(lat) * math.cos(dec)) - math.tan(lat) * math.tan(dec)
+    ha = math.degrees(math.acos(max(-1.0, min(1.0, x))))
+    base = datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+    out = []
+    for m in (720 - 4 * (LON + ha) - eqt, 720 - 4 * (LON - ha) - eqt):
+        out.append((base + timedelta(minutes=m)).astimezone(TZ))
+    return out
+
+
+def build(fc, obs, now):
+    """meteo.lt forecast (+ latest station observations) -> structure used by render()."""
+    rows = []
+    for e in fc["forecastTimestamps"]:
+        if e.get("airTemperature") is None:
+            continue
+        rows.append((_utc(e["forecastTimeUtc"]), e))
+    rows.sort(key=lambda r: r[0])
+    if not rows:
+        raise RuntimeError("empty forecast")
+
+    # nearest forecast entry to "now" (used as fallback for the current block)
+    near = min(rows, key=lambda r: abs(r[0] - now))[1]
+
+    cur = None
+    if obs and obs.get("observations"):
+        o = sorted(obs["observations"], key=lambda x: x["observationTimeUtc"])[-1]
+        if o.get("airTemperature") is not None and now - _utc(o["observationTimeUtc"]) <= OBS_MAX_AGE:
+            cur = {"temp": o["airTemperature"],
+                   "feels": o.get("feelsLikeTemperature") if o.get("feelsLikeTemperature") is not None else o["airTemperature"],
+                   "wind": (o.get("windSpeed") or 0) * 3.6,
+                   "cond": cond(o.get("conditionCode") or near.get("conditionCode"))}
+    if cur is None:
+        cur = {"temp": near["airTemperature"],
+               "feels": near["feelsLikeTemperature"] if near.get("feelsLikeTemperature") is not None else near["airTemperature"],
+               "wind": (near.get("windSpeed") or 0) * 3.6,
+               "cond": cond(near.get("conditionCode"))}
+
+    start = now.replace(minute=0, second=0, microsecond=0)
+    hourly = [(t, e["airTemperature"], e.get("totalPrecipitation") or 0.0)
+              for t, e in rows if t >= start][:12]
+
+    daily = []
+    for k in (1, 2, 3):
+        day = (now + timedelta(days=k)).date()
+        es = [(t, e) for t, e in rows if t.date() == day]
+        if not es:
+            daily.append((day, None, None, cond(None)))
+            continue
+        temps = [e["airTemperature"] for _, e in es]
+        pool = [e.get("conditionCode") for t, e in es if 8 <= t.hour <= 20 and e.get("conditionCode")]
+        pool = pool or [e.get("conditionCode") for _, e in es if e.get("conditionCode")]
+        code = None
+        if pool:
+            code = max(set(pool), key=lambda c: (pool.count(c), SEVERITY.index(c) if c in SEVERITY else -1))
+        daily.append((day, max(temps), min(temps), cond(code)))
+
+    sr, ss = sun_times(now.date())
+    return {"current": cur, "hourly": hourly, "daily": daily,
+            "sun": (sr.strftime("%H:%M"), ss.strftime("%H:%M"))}
+
+
+def fetch_weather():
+    fc = _get(f"{API}/places/{PLACE}/forecasts/long-term")
+    try:
+        obs = _get(f"{API}/stations/{STATION}/observations/latest")
+    except Exception:
+        obs = None
+    return build(fc, obs, datetime.now(TZ))
+
+
+DEMO_NOW = datetime(2026, 12, 3, 7, 40, tzinfo=TZ)
+
+
 def demo_weather():
-    return {
-        "current": {"temperature_2m": 2.4, "apparent_temperature": -0.8,
-                    "weather_code": 3, "wind_speed_10m": 14.0},
-        "hourly": demo_hourly(),
-        "daily": {
-            "time": ["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26"],
-            "weather_code": [3, 61, 71, 0],
-            "temperature_2m_max": [3.1, 4.0, 0.5, -1.2],
-            "temperature_2m_min": [-0.5, 1.2, -2.0, -4.8],
-            "sunrise": ["2026-11-23T07:46"] * 4,
-            "sunset": ["2026-11-23T15:52"] * 4,
-        },
-    }
-
-
-def demo_hourly():
-    from datetime import timedelta
-    t0 = datetime(2026, 11, 23, 0, 0)
-    temps = [2.4, 2.0, 1.8, 1.5, 1.4, 1.6, 2.2, 3.0, 3.8, 4.1, 4.3, 4.0, 3.5, 3.0,
-             2.6, 2.4, 2.2, 2.0, 1.9, 1.8, 1.7, 1.6, 1.5, 1.4]
-    prob = [5, 5, 10, 10, 15, 20, 35, 55, 70, 60, 45, 30, 20, 15, 10, 5, 5, 5, 0, 0, 0, 0, 0, 0]
-    times = [(t0 + timedelta(hours=i)).strftime("%Y-%m-%dT%H:00") for i in range(48)]
-    return {"time": times, "temperature_2m": (temps * 2)[:48],
-            "precipitation_probability": (prob * 2)[:48]}
+    """Synthetic data in the same shape as the meteo.lt API responses."""
+    t0 = datetime(2026, 12, 3, 2, 0)
+    stamps, t = [], t0
+    while t <= datetime(2026, 12, 10, 0, 0):
+        stamps.append(t)
+        if t < datetime(2026, 12, 5, 6, 0):
+            t += timedelta(hours=1)
+        elif t < datetime(2026, 12, 8, 12, 0):
+            t += timedelta(hours=3)
+        else:
+            t += timedelta(hours=6)
+    codes = ["cloudy", "cloudy", "light-snow", "snow", "cloudy-with-sunny-intervals", "clear",
+             "light-rain", "rain", "cloudy"]
+    fcs = []
+    for i, s in enumerate(stamps):
+        h = (i % 24)
+        fcs.append({"forecastTimeUtc": s.strftime("%Y-%m-%d %H:%M:%S"),
+                    "airTemperature": round(-2 + 3.0 * math.sin(i / 7.0) - 0.04 * i, 1),
+                    "feelsLikeTemperature": round(-6 + 3.0 * math.sin(i / 7.0), 1),
+                    "windSpeed": 3 + (i % 4), "conditionCode": codes[(i // 5) % len(codes)],
+                    "totalPrecipitation": [0, 0, 0.2, 0.6, 1.4, 0.3, 0, 0][i % 8] if (i // 5) % 3 else 0})
+    obs = {"observations": [
+        {"observationTimeUtc": (datetime(2026, 12, 2, 6, 0) + timedelta(hours=j)).strftime("%Y-%m-%d %H:%M:%S"),
+         "airTemperature": -3.2 + 0.05 * j, "feelsLikeTemperature": -7.5, "windSpeed": 3.3,
+         "conditionCode": "cloudy"} for j in range(24)]}
+    return build({"forecastTimestamps": fcs}, obs, DEMO_NOW)
 
 
 def icon(d, kind, cx, cy, s):
@@ -149,20 +273,18 @@ def center(d, text, y, font, fill=0, x0=0, x1=W):
     d.text((x0 + (x1 - x0 - w) / 2, y), text, font=font, fill=fill)
 
 
-def hourly_slice(data, now, n=12):
-    h = data["hourly"]
-    start = now.replace(minute=0, second=0, microsecond=0, tzinfo=None)
-    times = [datetime.fromisoformat(t) for t in h["time"]]
-    idx = next((i for i, t in enumerate(times) if t >= start), 0)
-    out = []
-    for i in range(idx, min(idx + n, len(times))):
-        pp = h["precipitation_probability"][i]
-        out.append((times[i], h["temperature_2m"][i], pp if pp is not None else 0))
-    return out
+def fit(f, text, size, maxw, bold=False, minsize=13):
+    """Largest font (<= size) whose rendering of text fits within maxw pixels."""
+    while size > minsize:
+        fnt = f(size, bold)
+        if fnt.getlength(text) <= maxw:
+            return fnt
+        size -= 1
+    return f(minsize, bold)
 
 
 def draw_hourly(d, f, rows, y0):
-    """Temperature line + precipitation-probability bars for the next hours."""
+    """Temperature line + precipitation (mm) bars for the next hours."""
     x_l, x_r = 40, W - 40
     n = len(rows)
     step = (x_r - x_l) / max(n - 1, 1)
@@ -173,12 +295,15 @@ def draw_hourly(d, f, rows, y0):
     ty0, ty1 = y0 + 64, y0 + 112        # temperature band (top..bottom)
     ys = [ty1 - (t - tmin) / span * (ty1 - ty0) for t in temps]
 
-    center(d, "Linija – temperatūra, stulpeliai – lietus", y0, f(18))
+    center(d, "Linija – temperatūra, stulpeliai – krituliai (mm)", y0, f(18))
 
     base, maxh = y0 + 164, 40
     bw = 28
-    for x, (_, _, pp) in zip(xs, rows):
-        h = int(pp / 100 * maxh)
+    full_mm = 2.0                       # bar is full at this many mm
+    for x, (_, _, mm) in zip(xs, rows):
+        h = int(min(mm / full_mm, 1.0) * maxh)
+        if mm > 0 and h < 2:
+            h = 2
         d.rectangle([x - bw // 2, base - maxh, x + bw // 2, base], outline=190)
         if h > 0:
             d.rectangle([x - bw // 2, base - h, x + bw // 2, base], fill=60)
@@ -189,16 +314,16 @@ def draw_hourly(d, f, rows, y0):
         d.ellipse([x - 5, y - 5, x + 5, y + 5], fill=0)
     for i, (x, y, t) in enumerate(zip(xs, ys, temps)):
         if i % 2 == 0:
-            txt = f"{t:+.0f}°"
+            txt = fmt_t(t)
             w = d.textlength(txt, font=f(22, True))
             d.text((x - w / 2, y - 33), txt, font=f(22, True), fill=0)
 
-    for i, (x, (t, _, pp)) in enumerate(zip(xs, rows)):
+    for i, (x, (t, _, mm)) in enumerate(zip(xs, rows)):
         lab = f"{t.hour:02d}"
         w = d.textlength(lab, font=f(20, True))
         d.text((x - w / 2, base + 4), lab, font=f(20, True), fill=0)
-        if i % 2 == 0 and pp >= 10:
-            pt = f"{pp}%"
+        if i % 2 == 0 and mm >= 0.1:
+            pt = f"{mm:.1f}"
             w = d.textlength(pt, font=f(16))
             d.text((x - w / 2, base + 28), pt, font=f(16), fill=0)
 
@@ -221,36 +346,36 @@ def render(data, now, clock=True):
 
     # Current weather
     cur = data["current"]
-    text, kind = wmo(cur["weather_code"])
+    text, kind = cur["cond"]
     icon(d, kind, 100, 250, 130)
-    d.text((196, 178), f"{cur['temperature_2m']:+.0f}°", font=f(104, True), fill=0)
-    d.text((200, 296), text, font=f(34), fill=0)
-    center(d, f"Jaučiasi {cur['apparent_temperature']:+.0f}°   ·   vėjas {cur['wind_speed_10m']:.0f} km/h",
-           340, f(26, True))
+    d.text((196, 178), fmt_t(cur["temp"]), font=f(104, True), fill=0)
+    d.text((200, 296), text, font=fit(f, text, 34, W - 200 - 30), fill=0)
+    center(d, f"Jaučiasi {fmt_t(cur['feels'])}   ·   vėjas {cur['wind']:.0f} km/h", 340, f(26, True))
     d.line([30, 382, W - 30, 382], fill=0, width=3)
 
     # Hourly forecast
-    draw_hourly(d, f, hourly_slice(data, now), 392)
+    draw_hourly(d, f, data["hourly"], 392)
     d.line([30, 608, W - 30, 608], fill=0, width=3)
 
     # 3-day forecast
-    day = data["daily"]
     colw = (W - 60) // 3
-    for i in range(1, 4):
-        x0 = 30 + (i - 1) * colw
+    for i, (day, tmax, tmin, (t, k)) in enumerate(data["daily"]):
+        x0 = 30 + i * colw
         x1 = x0 + colw
-        dt = datetime.fromisoformat(day["time"][i])
-        t, k = wmo(day["weather_code"][i])
-        center(d, WEEKDAYS_SHORT[dt.weekday()] + f" {dt.day}", 612, f(26, True), x0=x0, x1=x1)
+        center(d, WEEKDAYS_SHORT[day.weekday()] + f" {day.day}", 612, f(26, True), x0=x0, x1=x1)
         icon(d, k, (x0 + x1) // 2, 674, 56)
-        center(d, f"{day['temperature_2m_max'][i]:+.0f}° / {day['temperature_2m_min'][i]:+.0f}°",
-               712, f(24, True), x0=x0, x1=x1)
-        center(d, t, 742, f(19), x0=x0, x1=x1)
+        temps = "—" if tmax is None else f"{fmt_t(tmax)} / {fmt_t(tmin)}"
+        center(d, temps, 712, f(24, True), x0=x0, x1=x1)
+        center(d, t, 742, fit(f, t, 19, colw - 8), x0=x0, x1=x1)
 
     d.line([30, 771, W - 30, 771], fill=0, width=3)
-    sr = day["sunrise"][0][11:16]
-    ss = day["sunset"][0][11:16]
-    center(d, f"Saulėtekis {sr}   ·   Saulėlydis {ss}", 775, f(21))
+    sr, ss = data["sun"]
+    src = "Šaltinis: LHMT"
+    sf = f(15)
+    sw = d.textlength(src, font=sf)
+    d.text((W - 30 - sw, 782), src, font=sf, fill=0)
+    d.text((30, 775), f"Saulėtekis {sr}  ·  Saulėlydis {ss}",
+           font=fit(f, f"Saulėtekis {sr}  ·  Saulėlydis {ss}", 20, W - 60 - sw - 14), fill=0)
     return img
 
 
@@ -259,7 +384,7 @@ def main():
     demo = "--demo" in sys.argv
     now = datetime.now(TZ)
     if demo:
-        now = datetime(2026, 11, 23, 0, 10, tzinfo=TZ)
+        now = DEMO_NOW
         data = demo_weather()
     else:
         data = fetch_weather()
